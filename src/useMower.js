@@ -119,7 +119,10 @@ export default function useMower(speedPct) {
     host, setHost, status, error,
     online: !!status,
     armed: !!status?.armed,
-    maxRpm: status?.maxRpm ?? 200,   // firmware's TM4_DRIVE_MAX_RPM (100% speed)
+    // Motor rpm at 100% speed; non-zero speeds start at minRpm (firmware
+    // WEB_DRIVE_MIN/MAX_RPM). Older firmware has no minRpm: 0..maxRpm.
+    minRpm: status?.minRpm ?? 0,
+    maxRpm: status?.maxRpm ?? 200,
     arm: () => call('/arm'),
     disarm: () => { release(); return call('/disarm') },
     stop: () => { release(); return call('/stop') },
