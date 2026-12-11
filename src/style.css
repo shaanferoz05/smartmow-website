@@ -82,3 +82,15 @@
 .deck-x{position:absolute;top:12px;right:12px;border:0;background:#f1f4f1;border-radius:8px;width:30px;height:30px;display:grid;place-items:center;color:#4b5f53}
 @media(max-width:900px){.deck-main,.deck-cols{grid-template-columns:1fr}.deck-state{grid-row:auto}.deck-simgrid{grid-template-columns:repeat(2,1fr)}}
 @media(max-width:560px){.deck-motors{grid-template-columns:1fr}.cam-switchctl{width:100%}.cam-switchctl .primary{flex:1}}
+
+/* Cutting Deck Control: hardware mode */
+.deck-panel.hw{border-top-color:#e74949}
+.deck-hw-pill{display:inline-flex;align-items:center;gap:6px;background:#ffe6e6;color:#b52f2f;border:1px solid #f3b2b2;border-radius:20px;padding:6px 11px;font-size:11px;font-weight:800;letter-spacing:.6px;animation:campulse 1.6s infinite}
+.deck-hwnotice{display:flex;gap:12px;align-items:flex-start;background:#fff1f1;border:1px solid #f6c6c6;color:#a32f2f;padding:14px 16px;border-radius:12px;margin-bottom:18px}
+.deck-hwnotice svg{flex:none;margin-top:2px}
+.deck-hwnotice b{font-size:13px}
+.deck-hwnotice p{font-size:12px;margin:4px 0 0;color:#8f3b3b;line-height:1.5}
+.deck-mode{margin-bottom:12px}
+.deck-mode button{display:inline-flex;align-items:center;justify-content:center;gap:6px}
+.deck-mode button.hwsel{color:#c03535}
+.deck-why{margin:-4px 0 12px}

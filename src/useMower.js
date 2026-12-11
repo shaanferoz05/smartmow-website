@@ -8,7 +8,10 @@ import {useCallback, useEffect, useRef, useState} from 'react';
 //   /arm     request Power Ready (inverter contactor closes, motors stay off)
 //   /drive   ?l=<-1..1>&r=<-1..1> wheel commands, scaled by the firmware's max rpm
 //   /stop    ramp the wheels to 0 and stop, stay armed
-//   /disarm  motors off immediately, return to Startup
+//   /disarm  motors off immediately (wheels and blades), return to Startup
+//   /blade   ?on=1 blades on, ?keep=1 keep-alive, ?on=0 blades off
+//            (firmware branch website-wifi-blades; older firmware has no
+//            /blade and no "deckOn" in /status, so blade control stays off)
 //
 // Safety model: the firmware stops the wheels if /drive is not repeated within
 // its timeout (500 ms), so the mower only moves while a button is held down.
@@ -23,6 +26,7 @@ const DEFAULT_HOST = '/mower';
 const POLL_MS = 1000;             // status refresh while idle
 const DRIVE_MS = 100;             // /drive repeat rate while a button is held
 const REQUEST_TIMEOUT_MS = 800;   // a slower reply counts as "not reachable"
+const BLADE_KEEP_MS = 300;        // /blade?keep=1 rate while the blades run (firmware stops them after 1.5 s)
 
 // Address saved from a previous visit; localStorage can throw in private mode.
 const loadHost = () => {
@@ -41,6 +45,8 @@ export default function useMower(speedPct) {
   const speedRef = useRef(speedPct);            // read by the drive timer
   const driveTimer = useRef(null);              // set while a button is held
   const driveBusy = useRef(false);              // one /drive in flight at a time
+  const bladeTimer = useRef(null);              // set while the blades should run
+  const keepBusy = useRef(false);
   speedRef.current = speedPct;
 
   // Sends one GET request and stores the returned status. Any failure (timeout,
@@ -97,17 +103,38 @@ export default function useMower(speedPct) {
     driveTimer.current = setInterval(() => sendDrive(dir), DRIVE_MS);
   }, [release, sendDrive]);
 
-  // Losing focus or hiding the tab while holding a button must stop the mower.
+  // Blades: one /blade?on=1 per Start click (never repeated), then keep-alives
+  // that can only extend a run, never start one. Keep-alives stop as soon as
+  // the firmware reports the blades off (timeout, disarm, CAN loss).
+  const stopKeepalive = useCallback(() => { clearInterval(bladeTimer.current); bladeTimer.current = null }, []);
+  const bladeOff = useCallback(async () => { stopKeepalive(); return !!(await call('/blade?on=0')) }, [call, stopKeepalive]);
+  const bladeOn = useCallback(async () => {
+    stopKeepalive();
+    const json = await call('/blade?on=1');
+    if (!json?.deckOn) return false;
+    bladeTimer.current = setInterval(async () => {
+      if (keepBusy.current) return;
+      keepBusy.current = true;
+      const r = await call('/blade?keep=1');
+      keepBusy.current = false;
+      if (r && r.deckOn === false) stopKeepalive();
+    }, BLADE_KEEP_MS);
+    return true;
+  }, [call, stopKeepalive]);
+
+  // Losing focus or hiding the tab while holding a button must stop the mower;
+  // with the blades running it also switches them off.
   useEffect(() => {
-    const onHide = () => release();
+    const onHide = () => { release(); if (bladeTimer.current) bladeOff() };
     window.addEventListener('blur', onHide);
     document.addEventListener('visibilitychange', onHide);
     return () => {
       window.removeEventListener('blur', onHide);
       document.removeEventListener('visibilitychange', onHide);
       release();
+      if (bladeTimer.current) bladeOff();
     };
-  }, [release]);
+  }, [release, bladeOff]);
 
   // Address box changes are remembered for the next visit.
   const setHost = (h) => {
@@ -124,7 +151,10 @@ export default function useMower(speedPct) {
     minRpm: status?.minRpm ?? 0,
     maxRpm: status?.maxRpm ?? 200,
     arm: () => call('/arm'),
-    disarm: () => { release(); return call('/disarm') },
+    disarm: () => { release(); stopKeepalive(); return call('/disarm') },
+    // Blades over Wi-Fi (Cutting Deck Control, Hardware mode).
+    bladeSupported: typeof status?.deckOn === 'boolean', deckTargetRpm: status?.deckRpm ?? null,
+    bladeOn, bladeOff,
     stop: () => { release(); return call('/stop') },
     press, release,
   };

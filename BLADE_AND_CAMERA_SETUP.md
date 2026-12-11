@@ -1,6 +1,6 @@
 # SmartMow: Camera Switching and Blade (Cutting Deck) Control
 
-This covers the camera-switching feature and the **simulation-only** Cutting Deck Control panel. The blade panel sends **no commands to the Arduino**. Physical blade start is locked.
+This covers the camera-switching feature and the Cutting Deck Control panel. The panel starts in **Simulation mode** after every page load. **Hardware (Wi-Fi) mode** runs the real deck motors over Wi-Fi, the same way the wheels are driven, through the GIGA's web firmware (`/blade` endpoint, dana-mower-firmware branch `website-wifi-blades`).
 
 ---
 
@@ -81,30 +81,44 @@ The *Deck event log* records every transition.
 
 Automated checks: `npm test` runs 13 logic tests. A 68-check browser run (real Chrome with fake cameras) was also done during development.
 
+## 6b. Run the REAL blades and drive at the same time (Wi-Fi)
+
+**Before you start:** blades removed for the first tests, mower off the ground, everyone clear of the deck, and one person at the **physical E-stop**. The Wi-Fi firmware does **not** read the E-stop or ignition inputs; the physical E-stop must cut inverter power by itself.
+
+1. The GIGA must run the **web firmware with blade support** (PlatformIO env `giga_r1_m7_web`, branch `website-wifi-blades`). It joins the phone hotspot set in `web_secrets.h` (currently "Shaan") and prints its IP on the serial monitor.
+2. Turn on the phone hotspot and join it from the Mac as well. Start the website with `npm run dev` (if the GIGA's IP is not 172.20.10.13: `MOWER_URL=http://<ip> npm run dev`).
+3. Remote Control → Connection: select **Wi-Fi (web firmware)**. The status should show Online, CAN healthy, and all four inverters OK.
+4. Press **Arm controls** (`/arm`).
+5. Cutting Deck Control → **Hardware (Wi-Fi)** → confirm → tick **Enable blade controls** → **Start Blades** → confirm. This sends one `/blade?on=1`, then a `/blade?keep=1` keep-alive every 300 ms. The status reads STARTING, then RUNNING once both deck inverters report RUN near 200 rpm.
+6. Drive with the arrows while the blades run. Releasing an arrow and the centre square send `/stop`, which stops **only the wheels**.
+7. **Stop Blades** sends `/blade?on=0`. **Stop / Disarm** sends `/disarm` (wheels **and** blades).
+
+Fail-safes: if keep-alives stop for 1.5 s (Wi-Fi drop, browser closed, laptop asleep), the **firmware** switches the blades off, and they are never restarted automatically (a keep-alive can't start them). The website also sends `/blade?on=0` when the window loses focus, the tab is hidden, or you leave the Remote Control page. A reload always comes back in Simulation mode with nothing sent. A start that isn't confirmed by feedback within 15 s sends `/blade?on=0`, and it is never retried. CAN loss while armed disarms everything (existing behaviour).
+
 ## 7. Verified existing Arduino interfaces
 
-These were read from `~/dana-mower-firmware` (branch `bench-turn-command`, commit `8dc6633`). Nothing here was changed.
+Updated 2026-12-11 for the team's `main` commit `a025cc6` ("Full electrification"), plus branch `website-wifi-blades`, which only adds `/blade` to `web_control.cpp` / `web_config.h`.
 
 **Inverter map** (`firmware/arduino/src/tm4_config.h`), CAN 250 kbit/s:
 
 | Inverter | Role | Slave ID | RPDO IDs | TPDO1/3/4 | `present` | Direction |
 |---|---|---|---|---|---|---|
-| INV1 deck | DECK (blade) | 2 | 0x202/0x302/0x402/0x502 | 0x182/0x382/0x482 | **false** | +1 |
+| INV1 deck | DECK (blade) | 2 | 0x201/0x301/0x401/0x501 (fixed in a025cc6) | 0x182/0x382/0x482 | true | +1 |
 | INV2 deck | DECK (blade) | 3 | 0x203…0x503 | 0x183/0x383/0x483 | true | +1 |
 | INV3 drive L | DRIVE_LEFT | 4 | 0x204…0x504 | 0x184/0x384/0x484 | true | −1 |
 | INV4 drive R | DRIVE_RIGHT | 5 | 0x205…0x505 | 0x185/0x385/0x485 | true | +1 |
 
-`TM4_DECK_RPM = 200`. INV1 is not enabled yet (`present=false`). INV2 must be present because the contactor KM1 is wired through it.
+`TM4_DECK_RPM = 200`. INV2 must be present because the contactor KM1 is wired through it.
 
 **Deck motor control by firmware environment:**
 
 | Env | Deck behaviour |
 |---|---|
 | `giga_r1_m7` (full controller, `main.cpp` + `hal_arduino.cpp`) | Deck runs only in MANUAL state **and** the physical deck switch (D4) is on: `inv.request(enable && deckOn, TM4_DECK_RPM)`. Drive can only be *entered* with the deck switch off. |
-| `giga_r1_m7_web` (`web_control.cpp`) | Deck is **always forced off** (`inv.request(false, 0)`). |
-| `giga_r1_m7_can_bench` (`bench_can_test.cpp`) | Deck is never run. |
+| `giga_r1_m7_web` (`web_control.cpp`) | On `main`: deck **always off**. On `website-wifi-blades`: deck runs at `TM4_DECK_RPM` only while armed, after `/blade?on=1`, and while `/blade?keep=1` arrives within 1.5 s. `/disarm` and CAN loss stop it. |
+| `giga_r1_m7_can_bench` (`bench_can_test.cpp`) | Serial monitor: `b` = deck ON at `TM4_DECK_RPM`, `B` = deck OFF, `x` = everything off. **No E-stop/ignition input and no dead-man.** Not used by the website for blades. |
 
-**HTTP API** (web env only, all GET, no authentication): `/status`, `/arm`, `/drive?l=&r=`, `/stop`, `/disarm`. There is **no blade/deck endpoint**.
+**HTTP API** (web env only, all GET, no authentication): `/status`, `/arm`, `/drive?l=&r=`, `/stop`, `/disarm`, and on `website-wifi-blades` also `/blade?on=1|0`, `/blade?keep=1`. `/status` then adds `deckOn`, `deckRpm`, `deckTimeoutMs`.
 
 **Deck telemetry that already exists** (read-only): `/status` lists every inverter with `role:"deck"`, `present`, `healthy`, `phase`, `rpm`, `fault`, `level`, `dc`. The bench firmware's serial report prints the same fields for present inverters. The panel's *Hardware connection (real, read-only)* section shows these rows when the website is connected.
 
@@ -114,9 +128,9 @@ These were read from `~/dana-mower-firmware` (branch `bench-turn-command`, commi
 - *Bench env*: no dead-man timeout.
 - *Inverters*: fault if RPDOs are missing for 100 ms, and Fault 74 if SYNC is lost.
 
-## 8. Missing firmware integration (for team and advisor review)
+## 8. Remaining firmware work (for team and advisor review)
 
-Remote blade control does **not** exist and must be designed, reviewed and approved before any frontend hardware transport is written. Open decisions:
+Blade control now works over Wi-Fi with a firmware keep-alive. Still open:
 
 1. **Which env.** The full controller has the interlocks but no HTTP. The web env has HTTP but ignores ignition, E-stop and the deck switch. A remote deck command must not go into an env that bypasses those inputs.
 2. **Command interface** (proposal only, not implemented): for example `/deck/start`, `/deck/stop`, and a deck block in `/status`. Start must be refused unless ignition is on, the E-stop is released, CAN is healthy, there are no deck faults, both deck inverters are present, and (if the team requires it) the physical deck switch is on.
@@ -127,7 +141,7 @@ Remote blade control does **not** exist and must be designed, reviewed and appro
 7. **INV1.** Configure and bench-test INV1 in SmartView, then set `present=true`.
 8. Confirm deck direction, rpm, ramp and torque limits with the team (`TM4_DECK_RPM`, `TM4_TORQUE_LIMIT_PCT`). The frontend does not choose these values.
 
-**Frontend hook-up after approval:** implement `createHardwareTransport()` in `src/bladeControl.js` with the same shape as `createSimTransport()` (`subscribe`, `requestStart`, `requestStop`, `keepalive`, `dispose`). Map the approved `/status` fields into the same telemetry shape. Only after the acceptance test below passes, set `HARDWARE_BLADE_CONTROL_ENABLED`.
+**Frontend:** `createHardwareTransport()` in `src/bladeControl.js` calls `bladeOn`/`bladeOff` from `src/useMower.js`, which also sends the keep-alives. `HARDWARE_BLADE_CONTROL_ENABLED = false` removes Hardware mode entirely.
 
 ## 9. Required safety interlocks (hardware, independent of the website)
 
@@ -142,7 +156,8 @@ Remote blade control does **not** exist and must be designed, reviewed and appro
 
 - [ ] Agree on which env carries remote deck control and review the interface (section 8) with the advisor.
 - [ ] Implement it in firmware on a separate branch, with code review.
-- [ ] Configure and bench-test INV1 (`present=true`).
+- [x] Configure and bench-test INV1 (done by the team in a025cc6).
+- [ ] Review and merge `website-wifi-blades` (adds `/blade` to the web firmware) into the team firmware.
 - [ ] Verify the E-stop, ignition and deck-switch input circuits (`pins.h` says "after bench test").
 - [ ] Add authentication to the HTTP API.
 - [ ] Wire the frontend hardware transport to the approved interface.
@@ -165,9 +180,10 @@ Run this with the team present and the advisor's approval, in a clear test area,
 
 ## 12. Known limitations
 
-- Blade control is **simulation only**. No physical motor test has been done or passed.
+- The website's Hardware mode was tested only against a fake GIGA web server that follows the new firmware rules. The firmware compiles but has **not yet run on the GIGA**, and **no test of real blades driven from the website has been done yet.**
+- The Wi-Fi firmware ignores the E-stop/ignition inputs, and its HTTP API has no authentication: anyone on the hotspot can send commands.
 - Simulation values (200 rpm target, ramp rates, fault codes 9001/9002, 1.5 s keep-alive) are illustrative and **not** real motor parameters.
-- The simulation resets when you leave the Remote Control page or reload.
+- The simulation resets when you leave the Remote Control page or reload. In Hardware mode, leaving the Remote Control page sends `/blade?on=0`.
 - Camera feeds come from the computer running the browser. Remote (on-mower) MJPEG streaming is not implemented.
 - Safari may change camera IDs between sessions. The site falls back to matching by camera name.
 - Windows: a webcam that is open in another app or tab cannot be opened (the site shows "Camera is busy").
