@@ -1,0 +1,174 @@
+# SmartMow: Camera Switching and Blade (Cutting Deck) Control
+
+This covers the camera-switching feature and the **simulation-only** Cutting Deck Control panel. The blade panel sends **no commands to the Arduino**. Physical blade start is locked.
+
+---
+
+## 1. Start the website
+
+```bash
+cd ~/smartmow-website
+npm install        # first time only
+npm run dev        # http://localhost:5173
+npm test           # blade-control logic tests (node --test)
+npm run build      # production build into dist/
+```
+
+The camera also works on the deployed HTTPS site (https://smartmow-website.vercel.app/), because browsers allow cameras on `https://` and `http://localhost`. Mower control over the `/mower` proxy works only with `npm run dev` / `npm run preview`.
+
+Use **Chrome or Edge** for everything. USB mower control (Web Serial) needs them. The camera also works in Safari and Firefox.
+
+## 2. Connect the Logitech webcam
+
+1. Plug the Logitech HD 1080p webcam into a USB port on the computer (on a USB-C-only Mac, use an adapter).
+2. Close other apps that might be using it: Zoom, Teams, FaceTime, Photo Booth, Logi Tune, or the Windows Camera app. **Windows lets only one app use a webcam at a time.**
+3. Leave the SmartMow tab open. The site detects the new camera automatically and shows *"New camera detected: … Press Switch camera to use it."*
+
+## 3. Grant camera permission
+
+The first time you press **Start camera** or **Switch camera**, the browser asks for permission. Click **Allow**.
+
+If you blocked it by mistake:
+- **Browser:** click the camera icon at the right of the address bar, choose *Allow*, and reload.
+- **macOS:** System Settings → Privacy & Security → Camera → turn on your browser, then quit and reopen the browser.
+- **Windows:** Settings → Privacy & security → Camera → turn on *Camera access* and *Let desktop apps access your camera*.
+
+Browsers hide camera names until permission is granted, so the list says "Camera names appear after permission is granted" until then.
+
+## 4. Switch cameras
+
+The camera bar appears under the video on both the **Remote Control** and **Live Camera** pages.
+
+- **Switch camera** moves to the next camera. With the built-in camera and the Logitech webcam, it toggles between the two. If the camera is off, it asks for permission first and then switches.
+- A **camera dropdown** appears when more than two cameras are found (for example, an iPhone Continuity Camera or OBS). The Live Camera page also keeps its full camera list under *Detection settings*.
+- The bar shows the **actual camera name** and a tag (Logitech USB / Built-in / External USB / iPhone / Virtual), the **resolution**, the **frame rate the camera reports**, and the **measured frame rate**.
+- **720p / 1080p** selects the requested resolution. The camera may deliver less, and the displayed value is what it actually delivers.
+- The site remembers your last explicit choice. If that camera is unplugged at the next start, the site uses the default camera **and says so**. It never silently substitutes one camera for another.
+- If the active camera is unplugged, the video stops with a message naming that camera. The site does **not** switch on its own.
+
+How the Logitech webcam is identified: labels containing "Logitech"/"Logi", the Logitech USB vendor ID `046d` (macOS Chrome reports e.g. `HD Pro Webcam C920 (046d:082d)`), or common model names (C920, C270, Brio…).
+
+## 5. Test the camera controls (by hand)
+
+| # | Step | Expected |
+|---|------|----------|
+| 1 | Logitech unplugged. Remote Control → **Switch camera** | Built-in camera opens; notice "Only one camera found" |
+| 2 | Plug in the Logitech webcam | "New camera detected: …" appears within ~1 s |
+| 3 | **Switch camera** | Logitech feed shows; name tagged *Logitech USB*; built-in camera light turns **off** |
+| 4 | **Switch camera** again | Back to built-in; Logitech light off |
+| 5 | Fullscreen button (bottom right of the video) | Video fills the screen; Esc exits |
+| 6 | With Logitech active, unplug it | Video stops with "… was disconnected"; it does **not** jump to the built-in camera |
+| 7 | Reload the page, press **Start camera** (Logitech still unplugged) | Built-in opens with "Preferred camera … is not connected. Showing … instead." |
+| 8 | Plug Logitech back in, reload, **Start camera** | Logitech opens (preference remembered) |
+| 9 | **Stop camera** | Camera light turns off |
+
+## 6. Test blade controls in simulation mode
+
+Go to **Remote Control → Cutting Deck Control**. The purple **SIMULATION MODE** badge and notice are always shown.
+
+1. The state starts at **DISABLED**, and **Start Blades** is greyed out.
+2. Tick **Enable blade controls (simulation)** → **READY**.
+3. **Start Blades** opens a confirmation dialog → **Confirm simulated start** → **STARTING**. The deck motors go through PWM_REQ, then ramp up. The status changes to **RUNNING** only when both simulated motors report RUN at ≥ 90 % of the target rpm.
+4. **Stop Blades** → **STOPPING** → **STOPPED**.
+5. Open **Simulation test controls** to inject problems:
+   - *Fault motor 1 / 2*: **FAULT**, both motors stop, and the controls disable themselves.
+   - *Press E-stop / Ignition off / Break CAN*: the blades stop and Start is blocked.
+   - *Disconnect hardware*: **HARDWARE DISCONNECTED**.
+   - *Lose comms*: **STATUS UNKNOWN** after 2.5 s. The simulated firmware stops the blades on its own (keep-alive timeout). After *Restore comms*, the blades stay stopped and the controls must be re-enabled.
+6. Reload the page while RUNNING: it comes back **DISABLED** with the motors stopped.
+
+The *Deck event log* records every transition.
+
+Automated checks: `npm test` runs 13 logic tests. A 68-check browser run (real Chrome with fake cameras) was also done during development.
+
+## 7. Verified existing Arduino interfaces
+
+These were read from `~/dana-mower-firmware` (branch `bench-turn-command`, commit `8dc6633`). Nothing here was changed.
+
+**Inverter map** (`firmware/arduino/src/tm4_config.h`), CAN 250 kbit/s:
+
+| Inverter | Role | Slave ID | RPDO IDs | TPDO1/3/4 | `present` | Direction |
+|---|---|---|---|---|---|---|
+| INV1 deck | DECK (blade) | 2 | 0x202/0x302/0x402/0x502 | 0x182/0x382/0x482 | **false** | +1 |
+| INV2 deck | DECK (blade) | 3 | 0x203…0x503 | 0x183/0x383/0x483 | true | +1 |
+| INV3 drive L | DRIVE_LEFT | 4 | 0x204…0x504 | 0x184/0x384/0x484 | true | −1 |
+| INV4 drive R | DRIVE_RIGHT | 5 | 0x205…0x505 | 0x185/0x385/0x485 | true | +1 |
+
+`TM4_DECK_RPM = 200`. INV1 is not enabled yet (`present=false`). INV2 must be present because the contactor KM1 is wired through it.
+
+**Deck motor control by firmware environment:**
+
+| Env | Deck behaviour |
+|---|---|
+| `giga_r1_m7` (full controller, `main.cpp` + `hal_arduino.cpp`) | Deck runs only in MANUAL state **and** the physical deck switch (D4) is on: `inv.request(enable && deckOn, TM4_DECK_RPM)`. Drive can only be *entered* with the deck switch off. |
+| `giga_r1_m7_web` (`web_control.cpp`) | Deck is **always forced off** (`inv.request(false, 0)`). |
+| `giga_r1_m7_can_bench` (`bench_can_test.cpp`) | Deck is never run. |
+
+**HTTP API** (web env only, all GET, no authentication): `/status`, `/arm`, `/drive?l=&r=`, `/stop`, `/disarm`. There is **no blade/deck endpoint**.
+
+**Deck telemetry that already exists** (read-only): `/status` lists every inverter with `role:"deck"`, `present`, `healthy`, `phase`, `rpm`, `fault`, `level`, `dc`. The bench firmware's serial report prints the same fields for present inverters. The panel's *Hardware connection (real, read-only)* section shows these rows when the website is connected.
+
+**Safety mechanisms that already exist:**
+- *Full controller* (`common/src/safety.cpp`): E-stop pressed, ignition off, or CAN lost after it was healthy **latches a FAULT**. Clearing it needs ignition off → on, with E-stop released, healthy CAN, neutral handles, and the deck switch off. In FAULT, `hal_forceMotorsOff()` runs. Power Ready is requested only with ignition on and E-stop released.
+- *Web env*: a 500 ms dead-man timeout on `/drive`, and losing CAN health while armed disarms. It **ignores the ignition, E-stop and deck switch inputs**, so the physical E-stop must cut inverter power.
+- *Bench env*: no dead-man timeout.
+- *Inverters*: fault if RPDOs are missing for 100 ms, and Fault 74 if SYNC is lost.
+
+## 8. Missing firmware integration (for team and advisor review)
+
+Remote blade control does **not** exist and must be designed, reviewed and approved before any frontend hardware transport is written. Open decisions:
+
+1. **Which env.** The full controller has the interlocks but no HTTP. The web env has HTTP but ignores ignition, E-stop and the deck switch. A remote deck command must not go into an env that bypasses those inputs.
+2. **Command interface** (proposal only, not implemented): for example `/deck/start`, `/deck/stop`, and a deck block in `/status`. Start must be refused unless ignition is on, the E-stop is released, CAN is healthy, there are no deck faults, both deck inverters are present, and (if the team requires it) the physical deck switch is on.
+3. **Keep-alive.** The blades must stop if the website stops sending, as `/drive` does (the simulation uses 1.5 s; the real value is the team's decision).
+4. **Authentication.** The current API is open to anyone on the Wi-Fi. Blade commands need authentication.
+5. **Feedback.** Report per-deck-motor phase, actual rpm, fault code and level, plus the interlock inputs, so the UI can show RUNNING only from feedback.
+6. **Fault handling.** A fault on either deck inverter stops both, and recovery needs an explicit operator action.
+7. **INV1.** Configure and bench-test INV1 in SmartView, then set `present=true`.
+8. Confirm deck direction, rpm, ramp and torque limits with the team (`TM4_DECK_RPM`, `TM4_TORQUE_LIMIT_PCT`). The frontend does not choose these values.
+
+**Frontend hook-up after approval:** implement `createHardwareTransport()` in `src/bladeControl.js` with the same shape as `createSimTransport()` (`subscribe`, `requestStart`, `requestStop`, `keepalive`, `dispose`). Map the approved `/status` fields into the same telemetry shape. Only after the acceptance test below passes, set `HARDWARE_BLADE_CONTROL_ENABLED`.
+
+## 9. Required safety interlocks (hardware, independent of the website)
+
+- A physical E-stop that removes inverter power or enable in hardware, not through software.
+- Firmware-enforced interlocks (ignition, E-stop input, CAN health, deck faults) that the website cannot override.
+- A fail-safe stop when communication is lost (keep-alive timeout), and no automatic restart after recovery.
+- Authenticated control.
+- Running status taken only from verified inverter feedback.
+- **A browser button is not an emergency stop.** The camera view does not establish that the area is safe.
+
+## 10. What teammates must complete before hardware testing
+
+- [ ] Agree on which env carries remote deck control and review the interface (section 8) with the advisor.
+- [ ] Implement it in firmware on a separate branch, with code review.
+- [ ] Configure and bench-test INV1 (`present=true`).
+- [ ] Verify the E-stop, ignition and deck-switch input circuits (`pins.h` says "after bench test").
+- [ ] Add authentication to the HTTP API.
+- [ ] Wire the frontend hardware transport to the approved interface.
+
+## 11. Supervised hardware acceptance-test checklist
+
+Run this with the team present and the advisor's approval, in a clear test area, with the **cutting blades removed** for the initial motor tests and a person at the physical E-stop.
+
+- [ ] Blades removed; deck motors unloaded; area clear; E-stop within reach and tested first.
+- [ ] Page load and refresh never start the motors.
+- [ ] Start is refused when each interlock is open in turn (E-stop, ignition off, CAN disconnected, deck fault).
+- [ ] Start → both deck motors reach the target rpm; the UI shows RUNNING only after the inverters report it.
+- [ ] Stop → both motors stop; the UI shows STOPPED only after rpm reaches 0.
+- [ ] The physical E-stop stops both motors immediately, whatever the website shows.
+- [ ] Wi-Fi off, USB unplugged, or browser closed while running → the motors stop within the keep-alive time and do not restart on reconnect.
+- [ ] An injected or real inverter fault on either deck motor stops both and shows FAULT.
+- [ ] Repeated Start clicks send only one command; there are no automatic retries.
+- [ ] Traction drive still works and is unaffected by deck commands.
+- [ ] Record the results, firmware commit and inverter parameter files. Fit the blades only after the team and advisor sign off on a separate test.
+
+## 12. Known limitations
+
+- Blade control is **simulation only**. No physical motor test has been done or passed.
+- Simulation values (200 rpm target, ramp rates, fault codes 9001/9002, 1.5 s keep-alive) are illustrative and **not** real motor parameters.
+- The simulation resets when you leave the Remote Control page or reload.
+- Camera feeds come from the computer running the browser. Remote (on-mower) MJPEG streaming is not implemented.
+- Safari may change camera IDs between sessions. The site falls back to matching by camera name.
+- Windows: a webcam that is open in another app or tab cannot be opened (the site shows "Camera is busy").
+- Camera names, and therefore the Logitech tag, appear only after camera permission is granted.

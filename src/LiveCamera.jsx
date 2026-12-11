@@ -1,10 +1,12 @@
 import React, {createContext, useCallback, useContext, useEffect, useRef, useState} from 'react';
-import {CameraOff, Play, Square, Maximize, Minimize, AlertTriangle, ShieldCheck, ShieldAlert, Volume2, VolumeX, Settings} from 'lucide-react';
+import {CameraOff, Play, Square, Maximize, Minimize, AlertTriangle, ShieldCheck, ShieldAlert, Volume2, VolumeX, Settings, SwitchCamera, Camera, Info, RefreshCw} from 'lucide-react';
 
 // Live camera + collision detection (vision prototype).
 //
-// Camera: getUserMedia() on the computer running the browser (for the expo,
-// the MacBook's camera). The UI always shows the real camera name.
+// Camera: getUserMedia() on the computer running the browser: the built-in
+// camera or a USB webcam (Logitech HD 1080p) plugged into that computer.
+// Switch camera / the camera list pick between them; the UI always shows the
+// real camera name, resolution and frame rate. No server is involved.
 // Detection: MediaPipe Object Detector (EfficientDet-Lite0, 80 COCO classes)
 // running in the browser. The model and WASM are served from public/vision/,
 // so it works offline. Nothing leaves this computer and nothing is recorded.
@@ -18,7 +20,7 @@ import {CameraOff, Play, Square, Maximize, Minimize, AlertTriangle, ShieldCheck,
 // This is a driver aid, not a safety system: the physical E-stop stays primary.
 
 const SETTINGS_KEY = 'smartmow.vision.v1';
-const DEFAULTS = {deviceId: '', detect: true, peopleOnly: false, sensitivity: 50, sound: true, showPath: true, autoStop: false};
+const DEFAULTS = {deviceId: '', deviceLabel: '', quality: '720p', detect: true, peopleOnly: false, sensitivity: 50, sound: true, showPath: true, autoStop: false};
 const BASE = import.meta.env.BASE_URL;
 const DETECT_INTERVAL_MS = 66;   // ~15 detections per second
 const STALE_MS = 2000;           // no new camera frame for this long = stale
@@ -96,7 +98,39 @@ function beep(ctx) {
   o.start(); o.stop(ctx.currentTime + 0.16);
 }
 
+// ---- Camera identification ---------------------------------------------------
+// Labels are only available after camera permission. Logitech webcams often
+// do not say "Logitech" (macOS Chrome: "HD Pro Webcam C920 (046d:082d)"), so
+// the USB vendor id 046d and model names are matched too.
+export function cameraKind(label = '') {
+  if (/logi|046d:|\bc9[0-9]{2}\b|\bc[2-6][0-9]{2}\b|brio|streamcam/i.test(label)) return 'Logitech USB';
+  if (/iphone|continuity|desk view/i.test(label)) return 'iPhone';
+  if (/obs|virtual|snap camera|manycam|droidcam|zoom|teams/i.test(label)) return 'Virtual';
+  if (/facetime|built-?in|integrated|internal|isight|truevision/i.test(label)) return 'Built-in';
+  if (/usb|uvc|webcam|\([0-9a-f]{4}:[0-9a-f]{4}\)/i.test(label)) return 'External USB';
+  return label ? 'Camera' : '';
+}
+const cameraName = (d, i) => d?.label || `Camera ${i + 1}`;
+// The saved preference matches by deviceId first, then by label (Safari and
+// some browsers change deviceIds between sessions).
+const findCamera = (cams, pref) => cams.find(c => pref.deviceId && c.deviceId === pref.deviceId)
+  || cams.find(c => pref.deviceLabel && c.label === pref.deviceLabel) || null;
+const QUALITY = {'720p': {width: {ideal: 1280}, height: {ideal: 720}}, '1080p': {width: {ideal: 1920}, height: {ideal: 1080}}};
+
+const errorText = (e, label) => ({
+  NotAllowedError: 'Camera permission denied. Click the camera icon in the address bar and choose Allow. macOS: System Settings → Privacy & Security → Camera → turn on your browser. Windows: Settings → Privacy & security → Camera → allow desktop apps / your browser.',
+  SecurityError: 'Camera blocked by browser security settings. Use https:// or http://localhost.',
+  NotFoundError: label ? `Camera "${label}" was not found. Is it plugged in?` : 'No camera found on this computer.',
+  OverconstrainedError: label ? `Camera "${label}" is not available. Is it plugged in?` : 'This camera cannot provide the requested video format.',
+  NotReadableError: `Camera${label ? ` "${label}"` : ''} is busy or could not start. Close other apps or tabs using it (FaceTime, Photo Booth, Zoom, Teams, Windows Camera), then try again. If it is a USB webcam, unplug it and plug it back in.`,
+  AbortError: `Camera${label ? ` "${label}"` : ''} could not start. Try again, or unplug and replug the USB webcam.`,
+}[e?.name] || 'Camera error: ' + (e?.message || e?.name || 'unknown'));
+
 // ---- Shared camera session -------------------------------------------------
+// One camera stream for the whole site (Live Camera + Remote Control pages).
+// Every open goes through openCamera(): it stops the previous stream first
+// (Windows cannot open one webcam twice) and uses an operation number so a
+// slow, superseded request can never leave a second camera running.
 const CameraContext = createContext(null);
 const useCamera = () => useContext(CameraContext);
 
@@ -105,12 +139,18 @@ export function CameraProvider({children}) {
   const [stream, setStream] = useState(null);
   const [starting, setStarting] = useState(false);
   const [error, setError] = useState('');
+  const [notice, setNotice] = useState('');
   const [devices, setDevices] = useState([]);
+  const [active, setActive] = useState(null);   // {deviceId, label, kind, width, height, frameRate}
   const [vision, setVision] = useState({level: 0, objects: [], detFps: 0, fps: 0, model: 'idle', w: 0, h: 0, lastFrame: 0});
   const [events, setEvents] = useState([]);   // recent warnings, newest first
   const streamRef = useRef(null);
   const audioRef = useRef(null);
   const viewers = useRef(0);
+  const opRef = useRef(0);                     // bumps on every open/stop
+  const settingsRef = useRef(settings); settingsRef.current = settings;
+  const devicesRef = useRef(devices); devicesRef.current = devices;
+  const activeRef = useRef(active); activeRef.current = active;
 
   const setSettings = useCallback((patch) => setSettingsState(s => {
     const next = {...s, ...patch};
@@ -118,52 +158,155 @@ export function CameraProvider({children}) {
     return next;
   }), []);
 
-  const stop = useCallback(() => {
-    streamRef.current?.getTracks().forEach(t => { t.onended = null; t.stop() });
-    streamRef.current = null;
-    setStream(null); setStarting(false);
-    setVision(v => ({...v, level: 0, objects: [], fps: 0, detFps: 0}));
+  const listCameras = useCallback(async () => {
+    if (!navigator.mediaDevices?.enumerateDevices) return [];
+    try {
+      const cams = (await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput');
+      setDevices(cams);
+      return cams;
+    } catch { return [] }
   }, []);
 
-  const start = useCallback(async (deviceId) => {
-    setError('');
-    // Sound needs a user gesture to unlock; Start is that gesture.
+  const release = () => {
+    streamRef.current?.getTracks().forEach(t => { t.onended = null; t.stop() });
+    streamRef.current = null;
+  };
+
+  const stop = useCallback(() => {
+    opRef.current++;                           // cancels any open in progress
+    release();
+    setStream(null); setActive(null); setStarting(false);
+    setVision(v => ({...v, level: 0, objects: [], fps: 0, detFps: 0, w: 0, h: 0, lastFrame: 0}));
+  }, []);
+
+  // Opens one camera (target null = browser default). Resolves to the opened
+  // camera's info, 'notfound' (only with quietNotFound), or null on failure.
+  const openCamera = useCallback(async (target, {quietNotFound = false} = {}) => {
+    setError(''); setNotice('');
+    // Sound needs a user gesture to unlock; a camera button is that gesture.
     try {
       audioRef.current = audioRef.current || new (window.AudioContext || window.webkitAudioContext)();
       audioRef.current.resume();
     } catch {}
     if (!window.isSecureContext || !navigator.mediaDevices?.getUserMedia) {
-      setError('Camera needs http://localhost or an HTTPS site.'); return;
+      setError('Camera needs http://localhost or an HTTPS site.'); return null;
     }
-    streamRef.current?.getTracks().forEach(t => { t.onended = null; t.stop() });
-    setStarting(true);
-    const id = deviceId ?? settings.deviceId;
-    const video = {width: {ideal: 1280}, height: {ideal: 720}, frameRate: {ideal: 30}};
+    const op = ++opRef.current;
+    release();                                 // previous camera off before opening the next
+    setStream(null); setActive(null); setStarting(true);
+    const video = {...QUALITY[settingsRef.current.quality] || QUALITY['720p'], frameRate: {ideal: 30}};
     try {
-      let s;
-      try { s = await navigator.mediaDevices.getUserMedia({audio: false, video: id ? {...video, deviceId: {exact: id}} : video}) }
-      catch (e) {
-        if (id && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) s = await navigator.mediaDevices.getUserMedia({audio: false, video});
-        else throw e;
-      }
+      const s = await navigator.mediaDevices.getUserMedia({audio: false,
+        video: target?.deviceId ? {...video, deviceId: {exact: target.deviceId}} : video});
+      if (op !== opRef.current) { s.getTracks().forEach(t => t.stop()); return null }   // superseded
       const track = s.getVideoTracks()[0];
-      track.onended = () => { stop(); setError('Camera disconnected or taken by another app. Press Start camera to retry.') };
+      const st = track.getSettings?.() || {};
+      const info = {deviceId: st.deviceId || target?.deviceId || '', label: track.label || target?.label || 'Camera',
+        width: st.width || 0, height: st.height || 0, frameRate: st.frameRate ? Math.round(st.frameRate * 10) / 10 : null};
+      info.kind = cameraKind(info.label);
+      track.onended = () => {
+        if (streamRef.current !== s) return;
+        stop();
+        setError(`"${info.label}" stopped sending video (unplugged, or taken by another app). Reconnect it and press Start camera, or use Switch camera.`);
+      };
       streamRef.current = s;
-      setStream(s);
-      setDevices((await navigator.mediaDevices.enumerateDevices()).filter(d => d.kind === 'videoinput'));
+      setStream(s); setActive(info);
+      listCameras();                           // labels are available now
+      return info;
     } catch (e) {
-      setError({
-        NotAllowedError: 'Camera permission denied. Allow the camera in the browser address bar, and in macOS System Settings → Privacy & Security → Camera for your browser.',
-        NotFoundError: 'No camera found on this computer.',
-        NotReadableError: 'Camera is busy. Quit FaceTime, Photo Booth, Zoom or other camera apps, then press Start camera.',
-      }[e.name] || 'Camera error: ' + (e.message || e.name));
-    } finally { setStarting(false) }
-  }, [settings.deviceId, stop]);
+      if (op !== opRef.current) return null;
+      if (quietNotFound && (e.name === 'OverconstrainedError' || e.name === 'NotFoundError')) return 'notfound';
+      setError(errorText(e, target?.label));
+      return null;
+    } finally { if (op === opRef.current) setStarting(false) }
+  }, [listCameras, stop]);
+
+  // Start camera button: the remembered camera if it is connected; otherwise
+  // the default camera WITH a visible notice (never a silent substitute).
+  const start = useCallback(async () => {
+    const cams = await listCameras();
+    const pref = settingsRef.current;
+    const hit = findCamera(cams, pref);
+    if (hit) return openCamera({deviceId: hit.deviceId, label: hit.label});
+    const labelsKnown = cams.some(c => c.label);
+    if (pref.deviceId && !labelsKnown) {       // before permission: ids can't be checked, try it
+      const r = await openCamera({deviceId: pref.deviceId, label: pref.deviceLabel}, {quietNotFound: true});
+      if (r !== 'notfound') return r;
+    }
+    const info = await openCamera(null);
+    if (info && (pref.deviceId || pref.deviceLabel) && info.deviceId !== pref.deviceId)
+      setNotice(`Preferred camera${pref.deviceLabel ? ` "${pref.deviceLabel}"` : ''} is not connected. Showing "${info.label}" instead.`);
+    return info;
+  }, [listCameras, openCamera]);
+
+  // Explicit choice (dropdown or Switch camera): remembered for next time.
+  const selectCamera = useCallback(async (cam) => {
+    setSettings({deviceId: cam.deviceId, deviceLabel: cam.label});
+    return openCamera({deviceId: cam.deviceId, label: cam.label});
+  }, [openCamera, setSettings]);
 
   const chooseDevice = useCallback((deviceId) => {
-    setSettings({deviceId});
-    if (streamRef.current) start(deviceId);
-  }, [setSettings, start]);
+    const cam = devicesRef.current.find(d => d.deviceId === deviceId);
+    if (!deviceId || !cam) { setSettings({deviceId: '', deviceLabel: ''}); if (streamRef.current) openCamera(null); return }
+    if (streamRef.current || starting) selectCamera(cam);
+    else setSettings({deviceId: cam.deviceId, deviceLabel: cam.label});
+  }, [openCamera, setSettings, selectCamera, starting]);
+
+  // Switch camera: next camera in the list. If the camera is off and the
+  // browser has not granted permission yet, open the default first (this is
+  // what shows the permission prompt and reveals the camera names).
+  const switchCamera = useCallback(async () => {
+    let cams = await listCameras();
+    let current = activeRef.current?.deviceId;
+    if (!cams.some(c => c.label)) {
+      const info = await openCamera(null);
+      if (!info) return;
+      current = info.deviceId;
+      cams = await listCameras();
+    }
+    cams = cams.filter(c => c.deviceId);
+    if (!current) current = findCamera(cams, settingsRef.current)?.deviceId || cams[0]?.deviceId;
+    if (cams.length < 2) {
+      if (!streamRef.current) await openCamera(null);
+      setNotice(`Only one camera found${cams[0]?.label ? `: "${cams[0].label}"` : ''}. Plug in the Logitech webcam (USB) and press Switch camera again.`);
+      return;
+    }
+    const i = cams.findIndex(c => c.deviceId === current);
+    const next = cams[(i + 1) % cams.length];
+    if (next.deviceId === activeRef.current?.deviceId && streamRef.current) return;
+    return selectCamera(next);
+  }, [listCameras, openCamera, selectCamera]);
+
+  const setQuality = useCallback((quality) => {
+    setSettings({quality});
+    const a = activeRef.current;
+    if (a) { settingsRef.current = {...settingsRef.current, quality}; openCamera({deviceId: a.deviceId, label: a.label}) }
+  }, [openCamera, setSettings]);
+
+  // USB webcam plugged in / unplugged: refresh the list. If the active camera
+  // disappeared, stop and say so; never switch cameras on our own.
+  useEffect(() => {
+    const md = navigator.mediaDevices;
+    if (!md?.addEventListener) return;
+    listCameras();
+    const onChange = async () => {
+      const before = devicesRef.current;
+      const cams = await listCameras();
+      const known = (list, d) => list.some(x => x.deviceId === d.deviceId);
+      const added = cams.filter(c => c.deviceId && before.length && !known(before, c));
+      const removed = before.filter(b => b.deviceId && !known(cams, b));
+      const a = activeRef.current;
+      if (a && streamRef.current && removed.some(r => r.deviceId === a.deviceId)) {
+        stop();
+        setError(`"${a.label}" was disconnected. The video has stopped. Reconnect it and press Start camera, or press Switch camera to use another camera.`);
+        return;
+      }
+      if (added.length) setNotice(`New camera detected: ${added.map(c => `"${c.label || 'USB camera'}"`).join(', ')}. Press Switch camera to use it.`);
+      else if (removed.length) setNotice(`Camera removed: ${removed.map(c => `"${c.label || 'camera'}"`).join(', ')}.`);
+    };
+    md.addEventListener('devicechange', onChange);
+    return () => md.removeEventListener('devicechange', onChange);
+  }, [listCameras, stop]);
 
   // Views register while on screen; the camera is released when none is.
   // Deferred so moving between Live Camera and Remote Control keeps it on.
@@ -176,8 +319,8 @@ export function CameraProvider({children}) {
 
   useEffect(() => () => streamRef.current?.getTracks().forEach(t => t.stop()), []);
 
-  const value = {settings, setSettings, stream, starting, error, devices, start, stop, chooseDevice,
-    registerViewer, vision, setVision, events, addEvent, audioRef};
+  const value = {settings, setSettings, stream, starting, error, notice, devices, active, start, stop, chooseDevice,
+    switchCamera, setQuality, listCameras, registerViewer, vision, setVision, events, addEvent, audioRef};
   return <CameraContext.Provider value={value}>{children}</CameraContext.Provider>;
 }
 
@@ -339,7 +482,7 @@ function CameraStage({mower, compact}) {
       {stream && settings.detect && vision.model === 'loading' && <div className="cam-model">Loading detection model…</div>}
       {stream && settings.detect && vision.model === 'error' && <div className="cam-model err">Detection model failed to load</div>}
       {stream && (
-        <div className="cam-bottom">{vision.w}×{vision.h} · {vision.fps || '—'} fps{settings.detect && vision.detFps ? ` · detect ${vision.detFps}/s` : ''}</div>
+        <div className="cam-bottom" data-testid="cam-overlay">{cam.active?.label ? cam.active.label + ' · ' : ''}{vision.w}×{vision.h} · {vision.fps || '—'} fps{settings.detect && vision.detFps ? ` · detect ${vision.detFps}/s` : ''}</div>
       )}
       <button className="cam-fsbtn" onClick={toggleFull} disabled={!stream} title={full ? 'Exit fullscreen' : 'Fullscreen'}>
         {full ? <Minimize size={17} /> : <Maximize size={17} />}
@@ -350,13 +493,54 @@ function CameraStage({mower, compact}) {
 
 function CameraButtons() {
   const cam = useCamera();
-  return (
+  return <>
     <div className="cam-buttons">
-      <button className="primary" onClick={() => cam.start()} disabled={!!cam.stream || cam.starting}><Play size={16} /> Start camera</button>
-      <button className="secondary" onClick={cam.stop} disabled={!cam.stream}><Square size={15} /> Stop camera</button>
+      <button className="primary" data-testid="cam-start" onClick={() => cam.start()} disabled={!!cam.stream || cam.starting}><Play size={16} /> Start camera</button>
+      <button className="secondary" data-testid="cam-stop" onClick={cam.stop} disabled={!cam.stream && !cam.starting}><Square size={15} /> Stop camera</button>
       <button className={'secondary' + (cam.settings.sound ? '' : ' muted')} onClick={() => cam.setSettings({sound: !cam.settings.sound})} title="Warning sound">
         {cam.settings.sound ? <Volume2 size={16} /> : <VolumeX size={16} />} {cam.settings.sound ? 'Sound on' : 'Sound off'}
       </button>
+    </div>
+    <CameraSwitcher />
+  </>;
+}
+
+// Camera switching bar (both pages): active camera, Switch camera button,
+// list of cameras when there are more than two, video quality.
+function CameraSwitcher() {
+  const cam = useCamera();
+  const a = cam.active;
+  const named = cam.devices.filter(d => d.label);
+  const count = cam.devices.filter(d => d.deviceId || d.label).length;
+  return (
+    <div className="cam-switch" data-testid="cam-switch">
+      <div className="cam-current">
+        <Camera size={18} />
+        <div>
+          <b data-testid="cam-name">{a ? a.label : cam.starting ? 'Opening camera…' : 'No camera active'}</b>
+          {a?.kind && <span className={'cam-kind k-' + a.kind.split(' ')[0].toLowerCase()}>{a.kind}</span>}
+          <small data-testid="cam-specs">{a ? `${a.width || cam.vision.w || '—'}×${a.height || cam.vision.h || '—'} · ${a.frameRate ? a.frameRate + ' fps reported' : 'fps not reported'} · ${cam.vision.fps || '—'} fps measured`
+            : named.length ? `${named.length} camera${named.length === 1 ? '' : 's'} found` : count ? 'Camera names appear after permission is granted' : 'No camera detected yet'}</small>
+        </div>
+      </div>
+      <div className="cam-switchctl">
+        <button className="primary" data-testid="cam-switch-btn" onClick={cam.switchCamera} disabled={cam.starting} title="Switch between the built-in camera and the USB webcam">
+          <SwitchCamera size={16} /> Switch camera
+        </button>
+        {named.length > 2 && (
+          <select data-testid="cam-select" value={a?.deviceId || ''} onChange={e => cam.chooseDevice(e.target.value)} aria-label="Choose camera">
+            {!a && <option value="">Choose a camera…</option>}
+            {named.map((d, i) => <option key={d.deviceId || i} value={d.deviceId}>{cameraName(d, i)}{cameraKind(d.label) ? ` (${cameraKind(d.label)})` : ''}</option>)}
+          </select>
+        )}
+        <select value={cam.settings.quality || '720p'} onChange={e => cam.setQuality(e.target.value)} aria-label="Video quality" title="Requested resolution; the camera may give less">
+          <option value="720p">720p</option>
+          <option value="1080p">1080p</option>
+        </select>
+        <button className="secondary cam-refresh" onClick={cam.listCameras} title="Refresh camera list"><RefreshCw size={15} /></button>
+      </div>
+      {cam.notice && <div className="cam-note" data-testid="cam-notice"><Info size={15} /> {cam.notice}</div>}
+      {cam.error && cam.stream && <div className="cam-note err"><AlertTriangle size={15} /> {cam.error}</div>}
     </div>
   );
 }
@@ -418,9 +602,9 @@ export function LiveCameraPage({mower}) {
         <input type="range" min="0" max="100" step="5" value={settings.sensitivity} onChange={e => setSettings({sensitivity: +e.target.value})} />
         <p className="hint cam-left">Caution when an object fills {Math.round(t.caution * 100)}% of the view, Danger at {Math.round(t.danger * 100)}% (in the path, or sooner if it is approaching fast).</p>
         <label className="hostfield">Camera
-          <select value={settings.deviceId} onChange={e => cam.chooseDevice(e.target.value)}>
+          <select value={cam.active?.deviceId || settings.deviceId} onChange={e => cam.chooseDevice(e.target.value)}>
             <option value="">Default camera</option>
-            {cam.devices.map((d, i) => <option key={d.deviceId || i} value={d.deviceId}>{d.label || `Camera ${i + 1}`}</option>)}
+            {cam.devices.filter(d => d.deviceId).map((d, i) => <option key={d.deviceId} value={d.deviceId}>{cameraName(d, i)}{cameraKind(d.label) ? ` (${cameraKind(d.label)})` : ''}</option>)}
           </select>
         </label>
         <div className="divider" />
